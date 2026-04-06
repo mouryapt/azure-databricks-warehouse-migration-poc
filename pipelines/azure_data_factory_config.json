@@ -1,0 +1,237 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "description": "Azure Data Factory pipeline definitions for BO warehouse migration to Databricks",
+  "pipelines": [
+    {
+      "name": "pl_bo_warehouse_full_extract",
+      "description": "Full extract of legacy SQL Server / Business Objects warehouse tables to ADLS Gen2 Bronze layer",
+      "properties": {
+        "activities": [
+          {
+            "name": "GetTableList",
+            "type": "LookupActivity",
+            "typeProperties": {
+              "source": {
+                "type": "SqlServerSource",
+                "sqlReaderQuery": "SELECT TABLE_SCHEMA, TABLE_NAME, (SELECT SUM(row_count) FROM sys.dm_db_partition_stats WHERE object_id = OBJECT_ID(TABLE_SCHEMA + '.' + TABLE_NAME) AND index_id IN (0,1)) AS estimated_rows FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME"
+              },
+              "dataset": {
+                "referenceName": "ds_sqlserver_source",
+                "type": "DatasetReference"
+              },
+              "firstRowOnly": false
+            }
+          },
+          {
+            "name": "ForEachTable",
+            "type": "ForEachActivity",
+            "dependsOn": [{"activity": "GetTableList", "dependencyConditions": ["Succeeded"]}],
+            "typeProperties": {
+              "items": {"value": "@activity('GetTableList').output.value", "type": "Expression"},
+              "isSequential": false,
+              "batchCount": 10,
+              "activities": [
+                {
+                  "name": "CopyToBronze",
+                  "type": "CopyActivity",
+                  "typeProperties": {
+                    "source": {
+                      "type": "SqlServerSource",
+                      "sqlReaderQuery": {
+                        "value": "@concat('SELECT *, GETDATE() AS _extracted_at FROM ', item().TABLE_SCHEMA, '.', item().TABLE_NAME)",
+                        "type": "Expression"
+                      },
+                      "queryTimeout": "02:00:00",
+                      "partitionOption": "None"
+                    },
+                    "sink": {
+                      "type": "ParquetSink",
+                      "storeSettings": {
+                        "type": "AzureBlobFSWriteSettings",
+                        "copyBehavior": "FlattenHierarchy"
+                      },
+                      "formatSettings": {
+                        "type": "ParquetWriteSettings"
+                      }
+                    },
+                    "enableStaging": false,
+                    "parallelCopies": 4
+                  },
+                  "inputs": [{"referenceName": "ds_sqlserver_source", "type": "DatasetReference"}],
+                  "outputs": [
+                    {
+                      "referenceName": "ds_adls_bronze_parquet",
+                      "type": "DatasetReference",
+                      "parameters": {
+                        "schema_name": {"value": "@item().TABLE_SCHEMA", "type": "Expression"},
+                        "table_name": {"value": "@item().TABLE_NAME", "type": "Expression"}
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "name": "TriggerDatabricksTransformation",
+            "type": "DatabricksNotebookActivity",
+            "dependsOn": [{"activity": "ForEachTable", "dependencyConditions": ["Succeeded"]}],
+            "typeProperties": {
+              "notebookPath": "/Migrations/bo_warehouse/bronze_to_silver_transform",
+              "baseParameters": {
+                "execution_date": {"value": "@formatDateTime(utcnow(), 'yyyy-MM-dd')", "type": "Expression"},
+                "source_schema": "dbo",
+                "target_catalog": "main",
+                "target_schema": "silver"
+              }
+            },
+            "linkedServiceName": {"referenceName": "ls_databricks", "type": "LinkedServiceReference"}
+          }
+        ],
+        "parameters": {
+          "execution_date": {"type": "string", "defaultValue": "@formatDateTime(utcnow(), 'yyyy-MM-dd')"},
+          "source_schema": {"type": "string", "defaultValue": "dbo"}
+        }
+      }
+    },
+    {
+      "name": "pl_bo_warehouse_incremental_merge",
+      "description": "Incremental merge pipeline — loads changed rows from SQL Server to Delta Lake using watermark strategy",
+      "properties": {
+        "activities": [
+          {
+            "name": "GetWatermark",
+            "type": "LookupActivity",
+            "typeProperties": {
+              "source": {
+                "type": "AzureSqlSource",
+                "sqlReaderQuery": "SELECT watermark_value FROM migration_control.watermark_table WHERE table_name = '@{pipeline().parameters.table_name}'"
+              },
+              "dataset": {"referenceName": "ds_azure_sql_control", "type": "DatasetReference"}
+            }
+          },
+          {
+            "name": "IncrementalExtract",
+            "type": "CopyActivity",
+            "dependsOn": [{"activity": "GetWatermark", "dependencyConditions": ["Succeeded"]}],
+            "typeProperties": {
+              "source": {
+                "type": "SqlServerSource",
+                "sqlReaderQuery": {
+                  "value": "@concat('SELECT *, GETDATE() AS _extracted_at, ''U'' AS _change_type FROM ', pipeline().parameters.source_schema, '.', pipeline().parameters.table_name, ' WHERE ', pipeline().parameters.watermark_column, ' > ''', activity('GetWatermark').output.firstRow.watermark_value, '''')",
+                  "type": "Expression"
+                }
+              },
+              "sink": {
+                "type": "ParquetSink",
+                "storeSettings": {"type": "AzureBlobFSWriteSettings"}
+              }
+            },
+            "inputs": [{"referenceName": "ds_sqlserver_source", "type": "DatasetReference"}],
+            "outputs": [{"referenceName": "ds_adls_bronze_incremental", "type": "DatasetReference"}]
+          },
+          {
+            "name": "MergeIntoDelta",
+            "type": "DatabricksNotebookActivity",
+            "dependsOn": [{"activity": "IncrementalExtract", "dependencyConditions": ["Succeeded"]}],
+            "typeProperties": {
+              "notebookPath": "/Migrations/bo_warehouse/incremental_merge",
+              "baseParameters": {
+                "table_name": {"value": "@pipeline().parameters.table_name", "type": "Expression"},
+                "merge_keys": {"value": "@pipeline().parameters.merge_keys", "type": "Expression"},
+                "execution_date": {"value": "@formatDateTime(utcnow(), 'yyyy-MM-dd')", "type": "Expression"}
+              }
+            },
+            "linkedServiceName": {"referenceName": "ls_databricks", "type": "LinkedServiceReference"}
+          },
+          {
+            "name": "UpdateWatermark",
+            "type": "SqlServerStoredProcedureActivity",
+            "dependsOn": [{"activity": "MergeIntoDelta", "dependencyConditions": ["Succeeded"]}],
+            "typeProperties": {
+              "storedProcedureName": "migration_control.usp_update_watermark",
+              "storedProcedureParameters": {
+                "table_name": {"value": "@pipeline().parameters.table_name", "type": "String"},
+                "new_watermark": {"value": "@activity('IncrementalExtract').output.dataRead", "type": "String"}
+              }
+            },
+            "linkedServiceName": {"referenceName": "ls_azure_sql_control", "type": "LinkedServiceReference"}
+          }
+        ],
+        "parameters": {
+          "table_name": {"type": "string"},
+          "source_schema": {"type": "string", "defaultValue": "dbo"},
+          "watermark_column": {"type": "string", "defaultValue": "updated_at"},
+          "merge_keys": {"type": "string", "defaultValue": "id"}
+        }
+      }
+    }
+  ],
+  "datasets": [
+    {
+      "name": "ds_sqlserver_source",
+      "type": "SqlServerTable",
+      "linkedServiceName": {"referenceName": "ls_sqlserver_onprem", "type": "LinkedServiceReference"},
+      "typeProperties": {"schema": "dbo"}
+    },
+    {
+      "name": "ds_adls_bronze_parquet",
+      "type": "Parquet",
+      "linkedServiceName": {"referenceName": "ls_adls_gen2", "type": "LinkedServiceReference"},
+      "typeProperties": {
+        "location": {
+          "type": "AzureBlobFSLocation",
+          "fileSystem": "bronze",
+          "folderPath": {
+            "value": "@concat('warehouse/', dataset().schema_name, '/', dataset().table_name, '/', formatDateTime(utcnow(), 'yyyy/MM/dd'))",
+            "type": "Expression"
+          }
+        },
+        "compressionCodec": "snappy"
+      },
+      "parameters": {
+        "schema_name": {"type": "string"},
+        "table_name": {"type": "string"}
+      }
+    }
+  ],
+  "linkedServices": [
+    {
+      "name": "ls_sqlserver_onprem",
+      "type": "SqlServer",
+      "typeProperties": {
+        "connectionString": "Data Source=@{linkedService().host};Initial Catalog=@{linkedService().database};User ID=@{linkedService().username};Password=@{linkedService().password}",
+        "userName": "@{linkedService().username}"
+      },
+      "parameters": {
+        "host": {"type": "string"},
+        "database": {"type": "string"},
+        "username": {"type": "string"},
+        "password": {"type": "secureString"}
+      }
+    },
+    {
+      "name": "ls_adls_gen2",
+      "type": "AzureBlobFS",
+      "typeProperties": {
+        "url": "https://@{linkedService().storageAccountName}.dfs.core.windows.net",
+        "accountKey": {"type": "AzureKeyVaultSecret", "store": {"referenceName": "ls_keyvault", "type": "LinkedServiceReference"}, "secretName": "adls-account-key"}
+      },
+      "parameters": {"storageAccountName": {"type": "string"}}
+    },
+    {
+      "name": "ls_databricks",
+      "type": "AzureDatabricks",
+      "typeProperties": {
+        "domain": "https://@{linkedService().workspace_url}",
+        "accessToken": {"type": "AzureKeyVaultSecret", "store": {"referenceName": "ls_keyvault", "type": "LinkedServiceReference"}, "secretName": "databricks-pat"},
+        "existingClusterId": "@{linkedService().cluster_id}"
+      },
+      "parameters": {
+        "workspace_url": {"type": "string"},
+        "cluster_id": {"type": "string"}
+      }
+    }
+  ]
+}

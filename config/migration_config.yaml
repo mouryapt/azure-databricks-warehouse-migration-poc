@@ -1,0 +1,153 @@
+# Migration Configuration
+# Business Objects Warehouse → Azure Databricks Migration
+
+environment: development  # development | staging | production
+
+# ── Source: SQL Server / Business Objects ─────────────────────────────────────
+source:
+  type: sqlserver
+  host: "${SQL_SERVER_HOST}"
+  port: 1433
+  database: "${SQL_SERVER_DATABASE}"
+  username: "${SQL_SERVER_USERNAME}"
+  password: "${SQL_SERVER_PASSWORD}"
+  schema: dbo
+  # Business Objects specific
+  bo_cms_host: "${BO_CMS_HOST}"
+  bo_username: "${BO_USERNAME}"
+  bo_password: "${BO_PASSWORD}"
+
+# ── Target: Azure Databricks ──────────────────────────────────────────────────
+databricks:
+  workspace_url: "${DATABRICKS_WORKSPACE_URL}"
+  token: "${DATABRICKS_TOKEN}"
+  cluster_id: "${DATABRICKS_CLUSTER_ID}"
+  catalog: main
+  bronze_schema: bronze
+  silver_schema: silver
+  gold_schema: gold
+  unity_catalog_enabled: true
+
+# ── Azure Data Lake Storage Gen2 ──────────────────────────────────────────────
+adls:
+  storage_account: "${ADLS_STORAGE_ACCOUNT}"
+  containers:
+    bronze: bronze
+    silver: silver
+    gold: gold
+  connection_method: service_principal  # service_principal | managed_identity
+  client_id: "${AZURE_CLIENT_ID}"
+  client_secret: "${AZURE_CLIENT_SECRET}"
+  tenant_id: "${AZURE_TENANT_ID}"
+
+# ── Azure Data Factory ────────────────────────────────────────────────────────
+adf:
+  resource_group: "${ADF_RESOURCE_GROUP}"
+  factory_name: "${ADF_FACTORY_NAME}"
+  subscription_id: "${AZURE_SUBSCRIPTION_ID}"
+  integration_runtime: "SHIR-OnPrem"  # Self-hosted IR for SQL Server connectivity
+
+# ── Output directories ────────────────────────────────────────────────────────
+output_dir: schemas
+delta_scripts_dir: delta_scripts
+transpiled_sql_dir: transpiled_sql
+
+# ── Migration: Table Configuration ───────────────────────────────────────────
+tables:
+  - name: fact_sales
+    source_schema: dbo
+    primary_keys:
+      - sale_id
+    partition_by:
+      - sale_year
+    watermark_column: updated_at
+    load_strategy: INCREMENTAL_MERGE
+    estimated_rows: 50000000
+    data_quality_checks:
+      - name: sale_id_not_null
+        type: not_null
+        column: sale_id
+        threshold: 0
+      - name: amount_positive
+        type: value_range
+        column: amount
+        min: 0
+        max: 10000000
+      - name: minimum_row_count
+        type: row_count
+        min_rows: 1000
+
+  - name: dim_product
+    source_schema: dbo
+    primary_keys:
+      - product_id
+    partition_by: []
+    watermark_column: updated_at
+    load_strategy: INCREMENTAL_MERGE
+    estimated_rows: 5000
+    data_quality_checks:
+      - name: product_id_unique
+        type: unique
+        column: product_id
+      - name: product_name_not_null
+        type: not_null
+        column: product_name
+
+  - name: dim_customer
+    source_schema: dbo
+    primary_keys:
+      - customer_id
+    partition_by: []
+    watermark_column: updated_at
+    load_strategy: INCREMENTAL_MERGE
+    estimated_rows: 250000
+    data_quality_checks:
+      - name: customer_id_unique
+        type: unique
+        column: customer_id
+
+  - name: dim_date
+    source_schema: dbo
+    primary_keys:
+      - date_key
+    partition_by: []
+    watermark_column: null
+    load_strategy: FULL
+    estimated_rows: 36525
+
+# ── BO Universe Configuration ────────────────────────────────────────────────
+bo_universes:
+  - name: Sales_Reporting_Universe
+    file: "universes/Sales_Reporting_Universe.unv"
+    complexity: MEDIUM
+    report_count: 45
+
+  - name: Finance_Analytics_Universe
+    file: "universes/Finance_Analytics_Universe.unv"
+    complexity: HIGH
+    report_count: 62
+
+  - name: HR_Dashboard_Universe
+    file: "universes/HR_Dashboard_Universe.unv"
+    complexity: LOW
+    report_count: 18
+
+# ── SQL Transpiler Settings ───────────────────────────────────────────────────
+transpiler:
+  target_catalog: main
+  target_schema: silver
+  source_schemas_to_qualify:
+    - dbo
+    - sales
+    - finance
+    - hr
+  date_format_input: DD/MM/YYYY
+  date_format_output: YYYY-MM-DD
+
+# ── Monitoring & Alerting ────────────────────────────────────────────────────
+monitoring:
+  enable_data_quality_alerts: true
+  alert_email: "${ALERT_EMAIL}"
+  slack_webhook: "${SLACK_WEBHOOK_URL}"
+  failed_dq_check_action: warn  # warn | fail | quarantine
+  row_count_variance_threshold_pct: 5.0  # Alert if row count deviates >5% from expected
